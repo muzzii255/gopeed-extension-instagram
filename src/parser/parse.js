@@ -56,50 +56,103 @@ export function getFetchOptions(settings) {
   return options;
 }
 
-export async function fetchPostData(url, settings) {
-  const fetchOptions = getFetchOptions(settings);
-  const response = await fetch(url, fetchOptions);
+// Gopeed only shows MessageError to the user; any other error is swallowed and
+// Gopeed falls back to downloading the page itself as an HTML file.
+export function userError(message) {
+  return typeof MessageError === 'function' ? new MessageError(message) : new Error(message);
+}
 
-  if (!response.ok) {
-    throw new Error(`Request failed: ${response.status}`);
-  }
+// Logged-out /reel/ pages carry no media data, while /reels/ pages embed a
+// reels feed that starts with the requested reel, so always fetch the latter.
+export function buildReelsUrl(shortcode) {
+  return `https://www.instagram.com/reels/${shortcode}/`;
+}
 
-  const html = await response.text();
-
+// The page holds several ScheduledServerJS/RelayPrefetchedStreamCache scripts
+// (e.g. a landing dialog query before the reels feed query), so parse them all.
+export function extractRelayData(html) {
   const scriptRegex = /<script[^>]*>([\s\S]*?)<\/script>/gi;
-  let scriptContent = null;
+  const results = [];
   let match;
   while ((match = scriptRegex.exec(html)) !== null) {
     const content = match[1];
-    if (content.includes('ScheduledServerJS') && content.includes('RelayPrefetchedStreamCache')) {
-      scriptContent = content;
-      break;
+    if (!content.includes('ScheduledServerJS') || !content.includes('RelayPrefetchedStreamCache')) {
+      continue;
+    }
+    const jsonStart = content.indexOf('{');
+    const jsonEnd = content.lastIndexOf('}');
+    if (jsonStart === -1 || jsonEnd === -1) continue;
+    try {
+      results.push(JSON.parse(content.substring(jsonStart, jsonEnd + 1)));
+    } catch (e) {
+      // Not every matching script is plain JSON; skip the ones that are not.
     }
   }
+  return results;
+}
 
-  if (!scriptContent) {
-    throw new Error(
-      'Could not find ScheduledServerJS script. The page structure may have changed or login is required.'
+export async function fetchPostData(shortcode, settings) {
+  const fetchOptions = getFetchOptions(settings);
+  const response = await fetch(buildReelsUrl(shortcode), fetchOptions);
+
+  if (!response.ok) {
+    throw userError(`Instagram request failed with status ${response.status}`);
+  }
+
+  const html = await response.text();
+  const relayData = extractRelayData(html);
+
+  if (relayData.length === 0) {
+    throw userError(
+      'Could not find reel data on the Instagram page. The page structure may have changed or login is required.'
     );
   }
 
-  const jsonStart = scriptContent.indexOf('{');
-  const jsonEnd = scriptContent.lastIndexOf('}');
-  if (jsonStart === -1 || jsonEnd === -1) {
-    throw new Error('Could not find JSON in script content');
+  const mediaItems = parseMediaItems(relayData);
+  const seen = new Set();
+  const targetItems = mediaItems.filter((item) => {
+    if (item.code !== shortcode) return false;
+    const key = item.id || item.videos[0]?.url || item.images[0]?.url;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  if (targetItems.length === 0) {
+    throw userError(
+      mediaItems.length === 0
+        ? 'No media found on the Instagram page. The page structure may have changed or login is required.'
+        : `Reel ${shortcode} was not found on the Instagram page. It may be private or removed.`
+    );
   }
 
-  const jsonStr = scriptContent.substring(jsonStart, jsonEnd + 1);
-  const data = JSON.parse(jsonStr);
+  return targetItems;
+}
 
+export function parseMediaItems(data) {
   const mediaItems = [];
-  const searchForMedia = (obj) => {
+  const searchForMedia = (obj, parentCode) => {
     if (!obj || typeof obj !== 'object') return;
+
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        searchForMedia(item, parentCode);
+      }
+      return;
+    }
+
+    // Carousel children have no code of their own, so they inherit the parent's.
+    if (obj.carousel_media && Array.isArray(obj.carousel_media)) {
+      for (const item of obj.carousel_media) {
+        searchForMedia(item, obj.code || parentCode);
+      }
+      return;
+    }
 
     if (obj.video_versions && Array.isArray(obj.video_versions)) {
       const item = {
         id: obj.pk || obj.id || '',
-        code: obj.code || '',
+        code: obj.code || parentCode || '',
         username: obj.user?.username || '',
         videos: obj.video_versions.map((v) => ({
           url: v.url,
@@ -123,10 +176,10 @@ export async function fetchPostData(url, settings) {
       return;
     }
 
-    if (obj.image_versions2?.candidates && !obj.video_versions) {
+    if (obj.image_versions2?.candidates) {
       mediaItems.push({
         id: obj.pk || obj.id || '',
-        code: obj.code || '',
+        code: obj.code || parentCode || '',
         username: obj.user?.username || '',
         videos: [],
         images: obj.image_versions2.candidates.map((c) => ({
@@ -139,30 +192,12 @@ export async function fetchPostData(url, settings) {
       return;
     }
 
-    if (obj.carousel_media && Array.isArray(obj.carousel_media)) {
-      for (const item of obj.carousel_media) {
-        searchForMedia(item);
-      }
-      return;
-    }
-
-    if (Array.isArray(obj)) {
-      for (const item of obj) {
-        searchForMedia(item);
-      }
-    } else {
-      for (const key of Object.keys(obj)) {
-        searchForMedia(obj[key]);
-      }
+    for (const key of Object.keys(obj)) {
+      searchForMedia(obj[key], parentCode);
     }
   };
 
   searchForMedia(data);
-
-  if (mediaItems.length === 0) {
-    throw new Error('No media found in response');
-  }
-
   return mediaItems;
 }
 

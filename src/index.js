@@ -6,10 +6,10 @@ gopeed.events.onResolve(async (ctx) => {
 
   const shortcode = parser.extractShortcode(url);
   if (!shortcode) {
-    throw new Error('Invalid Instagram URL. Could not extract shortcode.');
+    throw parser.userError('Invalid Instagram URL. Could not extract shortcode.');
   }
 
-  const mediaItems = await parser.fetchPostData(url, settings);
+  const mediaItems = await parser.fetchPostData(shortcode, settings);
   const files = [];
 
   for (let i = 0; i < mediaItems.length; i++) {
@@ -31,7 +31,7 @@ gopeed.events.onResolve(async (ctx) => {
   }
 
   if (files.length === 0) {
-    throw new Error('No downloadable media found');
+    throw parser.userError('No downloadable video found for this reel.');
   }
 
   ctx.res = {
